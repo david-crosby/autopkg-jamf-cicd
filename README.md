@@ -1,10 +1,5 @@
 # 🚀 AutoPkg to Jamf Pro CI/CD Pipeline - Complete Package
 
-**Created for:** David Crosby (Bing)  
-**Email:** bing@bing-bong.co.uk  
-**Date:** 28 October 2025  
-**Version:** 0.1.0
-
 ## 📦 What You've Received
 
 A complete, production-ready GitHub repository for deploying AutoPkg packages to Jamf Pro with a CI/CD pipeline supporting three environments (Sandbox, Staging, Production).
