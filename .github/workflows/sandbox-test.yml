@@ -1,0 +1,202 @@
+name: Sandbox Testing
+
+on:
+  push:
+    branches:
+      - 'feat-**'
+      - 'fix-**'
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened]
+
+env:
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  validate:
+    name: Validate Changes
+    runs-on: macos-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pyyaml jinja2
+      
+      - name: Validate branch naming
+        run: |
+          BRANCH_NAME="${GITHUB_REF#refs/heads/}"
+          if [[ ! "$BRANCH_NAME" =~ ^(feat-|fix-) ]]; then
+            echo "❌ Branch name must start with 'feat-' or 'fix-'"
+            echo "Current branch: $BRANCH_NAME"
+            exit 1
+          fi
+          echo "✅ Branch naming convention valid: $BRANCH_NAME"
+      
+      - name: Validate AutoPkg recipes
+        run: |
+          echo "🔍 Validating AutoPkg recipes..."
+          python scripts/validate-packages.py
+      
+      - name: Check for sensitive data
+        run: |
+          echo "🔒 Checking for sensitive data in commits..."
+          if git grep -i -E '(password|secret|api[_-]?key|token|credential).*=.*["\047]' HEAD -- '*.py' '*.sh' '*.yml' '*.yaml'; then
+            echo "❌ Potential sensitive data found in code!"
+            exit 1
+          fi
+          echo "✅ No sensitive data found"
+
+  test-sandbox:
+    name: Test in Sandbox
+    runs-on: macos-latest
+    needs: validate
+    if: github.event_name == 'push'
+    environment:
+      name: sandbox
+      url: ${{ secrets.JAMF_SANDBOX_URL }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pyyaml jinja2
+      
+      - name: Install AutoPkg
+        run: |
+          echo "📦 Installing AutoPkg..."
+          # Download and install AutoPkg
+          AUTOPKG_VERSION="2.7.2"
+          curl -L -o /tmp/autopkg.pkg \
+            "https://github.com/autopkg/autopkg/releases/download/v${AUTOPKG_VERSION}/autopkg-${AUTOPKG_VERSION}.pkg"
+          sudo installer -pkg /tmp/autopkg.pkg -target /
+          
+          # Verify installation
+          autopkg version
+      
+      - name: Configure AutoPkg
+        run: |
+          echo "⚙️ Configuring AutoPkg..."
+          mkdir -p ~/Library/AutoPkg/RecipeRepos
+          mkdir -p ~/Library/AutoPkg/RecipeOverrides
+          
+          # Copy recipes from repo
+          if [ -d "autopkg/recipes" ]; then
+            cp -r autopkg/recipes/* ~/Library/AutoPkg/
+          fi
+          
+          if [ -d "autopkg/overrides" ]; then
+            cp -r autopkg/overrides/* ~/Library/AutoPkg/RecipeOverrides/
+          fi
+      
+      - name: Get Jamf Pro Token
+        id: jamf-token
+        run: |
+          echo "🔐 Authenticating with Jamf Pro Sandbox..."
+          TOKEN=$(curl -s -X POST \
+            "${{ secrets.JAMF_SANDBOX_URL }}/api/oauth/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            -d "client_id=${{ secrets.JAMF_SANDBOX_CLIENT_ID }}" \
+            -d "client_secret=${{ secrets.JAMF_SANDBOX_CLIENT_SECRET }}" \
+            -d "grant_type=client_credentials" | \
+            python -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
+          
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+      
+      - name: Run AutoPkg and Deploy
+        env:
+          JAMF_URL: ${{ secrets.JAMF_SANDBOX_URL }}
+          JAMF_TOKEN: ${{ steps.jamf-token.outputs.token }}
+        run: |
+          echo "🚀 Running AutoPkg recipes and deploying to Sandbox..."
+          python scripts/deploy-to-jamf.py \
+            --environment sandbox \
+            --recipes autopkg/recipes/*.recipe \
+            --dry-run false
+      
+      - name: Generate deployment report
+        if: always()
+        run: |
+          echo "## 📊 Sandbox Deployment Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** Sandbox" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** ${GITHUB_REF#refs/heads/}" >> $GITHUB_STEP_SUMMARY
+          echo "**Commit:** ${GITHUB_SHA:0:7}" >> $GITHUB_STEP_SUMMARY
+          echo "**Status:** ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          
+          if [ -f deployment-report.json ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Deployed Packages" >> $GITHUB_STEP_SUMMARY
+            python -c "
+import json, sys
+with open('deployment-report.json') as f:
+    report = json.load(f)
+    for pkg in report.get('packages', []):
+        print(f\"- {pkg['name']} ({pkg['version']})\")
+" >> $GITHUB_STEP_SUMMARY
+          fi
+      
+      - name: Upload deployment artefacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-deployment-report
+          path: |
+            deployment-report.json
+            autopkg-results.json
+          retention-days: 30
+
+  comment-on-pr:
+    name: Comment on PR
+    runs-on: ubuntu-latest
+    needs: test-sandbox
+    if: github.event_name == 'pull_request'
+    permissions:
+      pull-requests: write
+    
+    steps:
+      - name: Comment PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const comment = `## ✅ Sandbox Testing Complete
+            
+            Your changes have been successfully tested in the Sandbox environment.
+            
+            **Next Steps:**
+            1. Review the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            2. Request reviews from team members
+            3. Once approved, merge to deploy to Staging
+            
+            **Environment:** Sandbox  
+            **Commit:** \`${context.sha.substring(0, 7)}\`
+            `;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });

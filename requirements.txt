@@ -1,0 +1,6 @@
+# Python dependencies for AutoPkg Jamf deployment scripts
+# Install with: pip install -r requirements.txt
+
+requests>=2.31.0
+pyyaml>=6.0.1
+jinja2>=3.1.2

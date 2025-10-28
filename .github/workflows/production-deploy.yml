@@ -1,0 +1,262 @@
+name: Deploy to Production
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - 'v*.*.*'
+
+env:
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  deploy-production:
+    name: Deploy to Production
+    runs-on: macos-latest
+    environment:
+      name: production
+      url: ${{ secrets.JAMF_PRODUCTION_URL }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Extract version from tag
+        id: version
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            VERSION="${{ github.event.release.tag_name }}"
+            VERSION="${VERSION#v}"
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "📦 Deploying version: $VERSION"
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pyyaml jinja2
+      
+      - name: Install AutoPkg
+        run: |
+          echo "📦 Installing AutoPkg..."
+          AUTOPKG_VERSION="2.7.2"
+          curl -L -o /tmp/autopkg.pkg \
+            "https://github.com/autopkg/autopkg/releases/download/v${AUTOPKG_VERSION}/autopkg-${AUTOPKG_VERSION}.pkg"
+          sudo installer -pkg /tmp/autopkg.pkg -target /
+          autopkg version
+      
+      - name: Configure AutoPkg
+        run: |
+          echo "⚙️ Configuring AutoPkg for Production..."
+          mkdir -p ~/Library/AutoPkg/RecipeRepos
+          mkdir -p ~/Library/AutoPkg/RecipeOverrides
+          
+          if [ -d "autopkg/recipes" ]; then
+            cp -r autopkg/recipes/* ~/Library/AutoPkg/
+          fi
+          
+          if [ -d "autopkg/overrides" ]; then
+            cp -r autopkg/overrides/* ~/Library/AutoPkg/RecipeOverrides/
+          fi
+      
+      - name: Create deployment approval checkpoint
+        run: |
+          echo "⚠️ PRODUCTION DEPLOYMENT" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Version:** ${{ steps.version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** Production" >> $GITHUB_STEP_SUMMARY
+          echo "**Tag:** ${{ github.ref }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "This will deploy to the PRODUCTION Jamf Pro instance." >> $GITHUB_STEP_SUMMARY
+      
+      - name: Get Jamf Pro Token
+        id: jamf-token
+        run: |
+          echo "🔐 Authenticating with Jamf Pro Production..."
+          TOKEN=$(curl -s -X POST \
+            "${{ secrets.JAMF_PRODUCTION_URL }}/api/oauth/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            -d "client_id=${{ secrets.JAMF_PRODUCTION_CLIENT_ID }}" \
+            -d "client_secret=${{ secrets.JAMF_PRODUCTION_CLIENT_SECRET }}" \
+            -d "grant_type=client_credentials" | \
+            python -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
+          
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+      
+      - name: Verify Staging deployment
+        env:
+          JAMF_STAGING_URL: ${{ secrets.JAMF_STAGING_URL }}
+          JAMF_STAGING_CLIENT_ID: ${{ secrets.JAMF_STAGING_CLIENT_ID }}
+          JAMF_STAGING_CLIENT_SECRET: ${{ secrets.JAMF_STAGING_CLIENT_SECRET }}
+        run: |
+          echo "🔍 Verifying packages exist in Staging..."
+          python scripts/verify-staging.py
+      
+      - name: Deploy to Production
+        env:
+          JAMF_URL: ${{ secrets.JAMF_PRODUCTION_URL }}
+          JAMF_TOKEN: ${{ steps.jamf-token.outputs.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "🚀 Deploying version $VERSION to Production..."
+          
+          python scripts/deploy-to-jamf.py \
+            --environment production \
+            --recipes autopkg/recipes/*.recipe \
+            --version "$VERSION" \
+            --dry-run false
+      
+      - name: Generate deployment report
+        if: always()
+        run: |
+          echo "## 🎉 Production Deployment Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** 🔴 Production" >> $GITHUB_STEP_SUMMARY
+          echo "**Version:** ${{ steps.version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Tag:** ${{ github.ref }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Deployed by:** ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Status:** ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Timestamp:** $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+          
+          if [ -f deployment-report.json ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Deployed Packages" >> $GITHUB_STEP_SUMMARY
+            python -c "
+import json
+with open('deployment-report.json') as f:
+    report = json.load(f)
+    if not report.get('packages'):
+        print('No packages deployed')
+    else:
+        print(f\"Total: {len(report['packages'])} packages\")
+        print('')
+        for pkg in report['packages']:
+            status = '✅' if pkg.get('success') else '❌'
+            print(f\"{status} **{pkg['name']}** v{pkg['version']}\")
+" >> $GITHUB_STEP_SUMMARY
+          fi
+      
+      - name: Upload deployment artefacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-deployment-${{ steps.version.outputs.version }}
+          path: |
+            deployment-report.json
+            autopkg-results.json
+          retention-days: 365
+      
+      - name: Create deployment record
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let packages = [];
+            
+            if (fs.existsSync('deployment-report.json')) {
+              const report = JSON.parse(fs.readFileSync('deployment-report.json', 'utf8'));
+              packages = report.packages || [];
+            }
+            
+            const comment = `## ✅ Production Deployment Successful
+            
+            **Version:** ${{ steps.version.outputs.version }}  
+            **Deployed:** ${new Date().toISOString()}  
+            **Packages:** ${packages.length}
+            
+            ### Deployed Packages
+            ${packages.map(p => `- ${p.name} (${p.version})`).join('\n')}
+            
+            **Deployment Run:** ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}
+            `;
+            
+            // Comment on the release
+            if (context.payload.release) {
+              await github.rest.issues.createComment({
+                issue_number: context.payload.release.id,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: comment
+              });
+            }
+      
+      - name: Notify on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `🚨 PRODUCTION Deployment Failed - v${{ steps.version.outputs.version }}`,
+              body: `## 🚨 CRITICAL: Production Deployment Failure
+              
+              **Version:** ${{ steps.version.outputs.version }}
+              **Tag:** ${context.ref}
+              **Workflow Run:** ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}
+              **Triggered by:** @${context.actor}
+              
+              ### Action Required
+              1. Review the workflow logs immediately
+              2. Verify the state of the Production Jamf Pro instance
+              3. Determine if rollback is necessary
+              4. Communicate status to stakeholders
+              
+              cc: @${context.actor}`,
+              labels: ['critical', 'deployment-failure', 'production'],
+              assignees: ['${context.actor}']
+            };
+            
+            await github.rest.issues.create(issue);
+      
+      - name: Post-deployment verification
+        if: success()
+        env:
+          JAMF_URL: ${{ secrets.JAMF_PRODUCTION_URL }}
+          JAMF_TOKEN: ${{ steps.jamf-token.outputs.token }}
+        run: |
+          echo "✅ Running post-deployment verification..."
+          python scripts/verify-deployment.py \
+            --environment production \
+            --version "${{ steps.version.outputs.version }}"
+      
+      - name: Update release notes
+        if: success() && github.event.release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let deploymentInfo = '\n\n---\n\n## 📦 Deployment Information\n\n';
+            deploymentInfo += `**Deployed to Production:** ${new Date().toISOString()}\n`;
+            deploymentInfo += `**Deployed by:** @${context.actor}\n`;
+            
+            if (fs.existsSync('deployment-report.json')) {
+              const report = JSON.parse(fs.readFileSync('deployment-report.json', 'utf8'));
+              if (report.packages && report.packages.length > 0) {
+                deploymentInfo += '\n### Packages\n\n';
+                report.packages.forEach(pkg => {
+                  deploymentInfo += `- ${pkg.name} (${pkg.version})\n`;
+                });
+              }
+            }
+            
+            const release = context.payload.release;
+            await github.rest.repos.updateRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              release_id: release.id,
+              body: release.body + deploymentInfo
+            });

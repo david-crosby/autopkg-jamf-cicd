@@ -1,0 +1,167 @@
+name: PR Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, edited]
+
+jobs:
+  validate-pr:
+    name: Validate Pull Request
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Validate PR title
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prTitle = context.payload.pull_request.title;
+            const validPrefixes = ['feat:', 'fix:', 'chore:', 'docs:', 'refactor:'];
+            
+            const isValid = validPrefixes.some(prefix => 
+              prTitle.toLowerCase().startsWith(prefix)
+            );
+            
+            if (!isValid) {
+              core.setFailed(
+                `❌ PR title must start with one of: ${validPrefixes.join(', ')}\n` +
+                `Current title: "${prTitle}"\n\n` +
+                `Examples:\n` +
+                `  - feat: Add new Chrome recipe\n` +
+                `  - fix: Correct Firefox deployment issue\n` +
+                `  - chore: Update dependencies`
+              );
+            } else {
+              console.log(`✅ PR title is valid: "${prTitle}"`);
+            }
+      
+      - name: Check PR description
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = context.payload.pull_request.body || '';
+            
+            if (body.trim().length < 10) {
+              core.setFailed(
+                '❌ PR description is too short. Please provide:\n' +
+                '  - What changes are being made\n' +
+                '  - Why these changes are needed\n' +
+                '  - How to test the changes'
+              );
+            } else {
+              console.log('✅ PR description is sufficient');
+            }
+      
+      - name: Check source branch
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const headRef = context.payload.pull_request.head.ref;
+            const validPrefixes = ['feat-', 'fix-'];
+            
+            const isValid = validPrefixes.some(prefix => 
+              headRef.startsWith(prefix)
+            );
+            
+            if (!isValid) {
+              core.setFailed(
+                `❌ Source branch must start with: ${validPrefixes.join(' or ')}\n` +
+                `Current branch: "${headRef}"\n\n` +
+                `Please create your branch with the correct prefix:\n` +
+                `  git checkout -b feat-your-feature-name\n` +
+                `  git checkout -b fix-your-bug-fix`
+              );
+            } else {
+              console.log(`✅ Source branch is valid: "${headRef}"`);
+            }
+      
+      - name: Add validation comment
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Check if we've already commented
+            const comments = await github.rest.issues.listComments({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+            });
+            
+            const botComment = comments.data.find(comment => 
+              comment.user.type === 'Bot' && 
+              comment.body.includes('PR Validation')
+            );
+            
+            const commentBody = `## ✅ PR Validation Passed
+            
+            Your pull request meets all requirements:
+            - ✅ Valid PR title format
+            - ✅ Sufficient description
+            - ✅ Valid branch naming convention
+            
+            **Next:** Wait for sandbox testing to complete, then request reviews.
+            `;
+            
+            if (botComment) {
+              // Update existing comment
+              await github.rest.issues.updateComment({
+                comment_id: botComment.id,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: commentBody
+              });
+            } else {
+              // Create new comment
+              await github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: commentBody
+              });
+            }
+
+  label-pr:
+    name: Label PR
+    runs-on: ubuntu-latest
+    needs: validate-pr
+    permissions:
+      pull-requests: write
+      contents: read
+    
+    steps:
+      - name: Add labels based on PR title
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prTitle = context.payload.pull_request.title.toLowerCase();
+            const labels = [];
+            
+            if (prTitle.startsWith('feat:')) {
+              labels.push('feature');
+            } else if (prTitle.startsWith('fix:')) {
+              labels.push('bugfix');
+            } else if (prTitle.startsWith('chore:')) {
+              labels.push('chore');
+            } else if (prTitle.startsWith('docs:')) {
+              labels.push('documentation');
+            }
+            
+            // Add environment label
+            labels.push('staging');
+            
+            if (labels.length > 0) {
+              await github.rest.issues.addLabels({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                labels: labels
+              });
+              
+              console.log(`Added labels: ${labels.join(', ')}`);
+            }

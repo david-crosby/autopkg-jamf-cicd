@@ -1,0 +1,187 @@
+name: Deploy to Staging
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  PYTHON_VERSION: '3.11'
+
+jobs:
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: macos-latest
+    environment:
+      name: staging
+      url: ${{ secrets.JAMF_STAGING_URL }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests pyyaml jinja2
+      
+      - name: Install AutoPkg
+        run: |
+          echo "📦 Installing AutoPkg..."
+          AUTOPKG_VERSION="2.7.2"
+          curl -L -o /tmp/autopkg.pkg \
+            "https://github.com/autopkg/autopkg/releases/download/v${AUTOPKG_VERSION}/autopkg-${AUTOPKG_VERSION}.pkg"
+          sudo installer -pkg /tmp/autopkg.pkg -target /
+          autopkg version
+      
+      - name: Configure AutoPkg
+        run: |
+          echo "⚙️ Configuring AutoPkg for Staging..."
+          mkdir -p ~/Library/AutoPkg/RecipeRepos
+          mkdir -p ~/Library/AutoPkg/RecipeOverrides
+          
+          if [ -d "autopkg/recipes" ]; then
+            cp -r autopkg/recipes/* ~/Library/AutoPkg/
+          fi
+          
+          if [ -d "autopkg/overrides" ]; then
+            cp -r autopkg/overrides/* ~/Library/AutoPkg/RecipeOverrides/
+          fi
+      
+      - name: Get changed files
+        id: changed-files
+        run: |
+          echo "📝 Detecting changed files..."
+          if [ "${{ github.event.before }}" == "0000000000000000000000000000000000000000" ]; then
+            # First commit - deploy all
+            echo "changed_recipes=all" >> $GITHUB_OUTPUT
+          else
+            # Get changed recipe files
+            CHANGED=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }} | \
+              grep -E '\.recipe$|\.recipe\.yaml$' || echo "")
+            
+            if [ -z "$CHANGED" ]; then
+              echo "changed_recipes=none" >> $GITHUB_OUTPUT
+            else
+              echo "changed_recipes=$CHANGED" >> $GITHUB_OUTPUT
+            fi
+          fi
+      
+      - name: Get Jamf Pro Token
+        id: jamf-token
+        run: |
+          echo "🔐 Authenticating with Jamf Pro Staging..."
+          TOKEN=$(curl -s -X POST \
+            "${{ secrets.JAMF_STAGING_URL }}/api/oauth/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            -d "client_id=${{ secrets.JAMF_STAGING_CLIENT_ID }}" \
+            -d "client_secret=${{ secrets.JAMF_STAGING_CLIENT_SECRET }}" \
+            -d "grant_type=client_credentials" | \
+            python -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
+          
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+      
+      - name: Deploy to Staging
+        env:
+          JAMF_URL: ${{ secrets.JAMF_STAGING_URL }}
+          JAMF_TOKEN: ${{ steps.jamf-token.outputs.token }}
+          CHANGED_RECIPES: ${{ steps.changed-files.outputs.changed_recipes }}
+        run: |
+          echo "🚀 Deploying to Staging environment..."
+          
+          if [ "$CHANGED_RECIPES" == "none" ]; then
+            echo "⚠️ No recipe changes detected - skipping deployment"
+            exit 0
+          fi
+          
+          python scripts/deploy-to-jamf.py \
+            --environment staging \
+            --recipes autopkg/recipes/*.recipe \
+            --changed-only "${{ steps.changed-files.outputs.changed_recipes != 'all' }}" \
+            --dry-run false
+      
+      - name: Generate deployment report
+        if: always()
+        run: |
+          echo "## 📊 Staging Deployment Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** Staging" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** main" >> $GITHUB_STEP_SUMMARY
+          echo "**Commit:** ${GITHUB_SHA:0:7}" >> $GITHUB_STEP_SUMMARY
+          echo "**Triggered by:** ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Status:** ${{ job.status }}" >> $GITHUB_STEP_SUMMARY
+          
+          if [ -f deployment-report.json ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Deployed Packages" >> $GITHUB_STEP_SUMMARY
+            python -c "
+import json
+with open('deployment-report.json') as f:
+    report = json.load(f)
+    if not report.get('packages'):
+        print('No packages deployed')
+    else:
+        for pkg in report['packages']:
+            status = '✅' if pkg.get('success') else '❌'
+            print(f\"{status} {pkg['name']} ({pkg['version']})\")
+" >> $GITHUB_STEP_SUMMARY
+          fi
+      
+      - name: Upload deployment artefacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staging-deployment-${{ github.sha }}
+          path: |
+            deployment-report.json
+            autopkg-results.json
+          retention-days: 90
+      
+      - name: Notify on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `❌ Staging Deployment Failed - ${context.sha.substring(0, 7)}`,
+              body: `## Staging Deployment Failure
+              
+              **Commit:** ${context.sha}
+              **Workflow Run:** ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}
+              **Triggered by:** @${context.actor}
+              
+              Please review the workflow logs and address the issue.
+              
+              cc: @${context.actor}`,
+              labels: ['deployment-failure', 'staging']
+            };
+            
+            await github.rest.issues.create(issue);
+
+  release-please:
+    name: Create Release PR
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    permissions:
+      contents: write
+      pull-requests: write
+    
+    steps:
+      - name: Run Release Please
+        uses: google-github-actions/release-please-action@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release-type: simple
+          package-name: autopkg-jamf
+          changelog-types: '[{"type":"feat","section":"Features","hidden":false},{"type":"fix","section":"Bug Fixes","hidden":false},{"type":"chore","section":"Miscellaneous","hidden":false}]'
